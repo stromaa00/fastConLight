@@ -252,16 +252,24 @@ class Advertiser:
 
     def __init__(self, adapter: str, interval_ms: int = DEFAULT_INTERVAL_MS) -> None:
         self._adapter = adapter
+        self._interval_ms = interval_ms
         self._mgmt: MgmtAdvertiser | None = MgmtAdvertiser(adapter, interval_ms)
         self._bluez = BlueZAdvertiser(adapter, max(interval_ms, DEFAULT_INTERVAL_MS))
         # Once MGMT has worked, later errors are treated as transient.
         self._mgmt_worked = False
 
-    async def advertise(self, manufacturer_id: int, data: bytes, duration: float) -> None:
-        """Advertise the payload for `duration` seconds."""
+    async def advertise(
+        self, manufacturer_id: int, data: bytes, duration: float, interval_ms: int | None = None
+    ) -> None:
+        """Advertise the payload for `duration` seconds.
+
+        `interval_ms` overrides the time between packets (MGMT only).
+        """
         if self._mgmt is not None:
             try:
-                await self._mgmt.advertise(manufacturer_id, data, duration)
+                await self._mgmt.advertise(
+                    manufacturer_id, data, duration, interval_ms or self._interval_ms
+                )
             except TimeoutError as err:
                 raise AdvertiseError("kernel management API timed out") from err
             except MgmtError as err:

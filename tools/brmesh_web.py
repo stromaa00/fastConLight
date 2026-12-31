@@ -15,6 +15,7 @@ from collections import deque
 import json
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from aiohttp import WSMsgType, web
 
@@ -185,6 +186,27 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
     return ws
 
 
+def only_from(allowed_hosts: set[str]):
+    """Refuse requests other web sites make through the user's browser.
+
+    Any page can post to localhost and open a WebSocket there, and could so
+    switch lights or read the keys in the log. The Host check stops a site from
+    pointing its own name at this address.
+    """
+
+    @web.middleware
+    async def middleware(request: web.Request, handler):
+        host = request.headers.get("Host", "")
+        origin = request.headers.get("Origin")
+        if urlsplit(f"//{host}").hostname not in allowed_hosts or (
+            origin is not None and urlsplit(origin).netloc != host
+        ):
+            raise web.HTTPForbidden(text="Request from another site refused")
+        return await handler(request)
+
+    return middleware
+
+
 async def on_shutdown(app: web.Application) -> None:
     await app["session"].disconnect()
 
@@ -193,9 +215,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Web frontend for brmesh_debug")
     parser.add_argument("--bind", default="127.0.0.1", help="address to listen on")
     parser.add_argument("--port", type=int, default=8099)
+    parser.add_argument(
+        "--allow-host", action="append", default=[], metavar="NAME",
+        help="host name the page may be opened with, besides localhost and the --bind address",
+    )
     args = parser.parse_args()
 
-    app = web.Application()
+    app = web.Application(
+        middlewares=[
+            only_from({"localhost", "127.0.0.1", "::1", args.bind.lower(), *args.allow_host})
+        ]
+    )
     app["session"] = Session()
     app.on_shutdown.append(on_shutdown)
     app.add_routes(

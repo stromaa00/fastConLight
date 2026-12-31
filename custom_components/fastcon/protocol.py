@@ -100,6 +100,10 @@ def device_type_name(device_type: int) -> str:
     return DEVICE_TYPE_NAMES.get(device_type, f"unknown type 0x{device_type:04X}")
 
 
+# Lights that take the colour command
+COLOR_LIGHT_TYPES = frozenset({LIGHT_RGB, LIGHT_RGBW, LIGHT_RGBCW})
+
+
 def is_light(device_type: int) -> bool:
     """Return True if the device type is a light."""
     return device_type in LIGHT_TYPE_NAMES
@@ -431,6 +435,24 @@ def parse_broadcast(payload: bytes) -> DiscoveredDevice | None:
         key=bytes(payload[12:16]),
         mesh_address=payload[2] ^ DEFAULT_ENCRYPT_KEY[2],
     )
+
+
+def did_address(did: bytes) -> str:
+    """The address lights use that don't send from 11:22:...: their DID backwards."""
+    return did[::-1].hex(":").upper()
+
+
+def sent_by_light(address: str, payload: bytes) -> bool:
+    """Whether a discovery broadcast came from the light it describes.
+
+    Most lights send from 11:22:..., others (e.g. Dusktec TD3C001) from their
+    own address, which is their DID backwards.
+    """
+    address = address.upper()
+    if address.startswith("11:22:"):
+        return True
+    found = parse_broadcast(payload)
+    return found is not None and address == did_address(found.did)
 
 
 @dataclass(frozen=True)

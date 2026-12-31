@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "BRMesh via Home Assistant Bluetooth",
-        "description": "Commands are broadcast from this Bluetooth adapter. Use the phone key from the BRMesh app if your lights are already set up there. Each mesh (phone key) is added as its own entry; several meshes can share one adapter.",
+        "description": "Commands are broadcast from this Bluetooth adapter. A random phone key is filled in for new lights. If your lights are already set up in the BRMesh app or with the ESP32 firmware, enter the key used there instead (the firmware's default is A1A2A3A4). Each mesh (phone key) is added as its own entry; several meshes can share one adapter.",
         "data": {
           "name": "Mesh name",
           "adapter": "Bluetooth adapter",
@@ -31,7 +31,9 @@
           "settings": "Settings",
           "groups": "Groups",
           "effects": "Effects",
-          "add_device": "Add a light manually"
+          "add_device": "Add a light manually",
+          "ambilight": "Ambilight",
+          "positions": "Light positions"
         }
       },
       "settings": {
@@ -112,6 +114,35 @@
       "overview": {
         "title": "Lights ({count})",
         "description": "Mesh address, group and type of every light, sorted by address. An arrow shows an address set but not yet confirmed by the light.\n\n{table}"
+      },
+      "ambilight": {
+        "title": "Ambilight",
+        "description": "Colour lights, groups and All lights get the effects Ambilight, Ambilight left, top, right and bottom, which follow the colours around the TV, and Ambilight by position, which gives each light the colour nearest to it (see Light positions). The TV must be set up in Home Assistant with the Philips TV integration, and its Ambilight must be on.",
+        "data": {
+          "ambilight_tv": "Philips TV",
+          "ambilight_response": "Response"
+        },
+        "data_description": {
+          "ambilight_tv": "Leave empty to turn this off.",
+          "ambilight_response": "Fast follows cuts and flashes at once. Calm fades slowly between scenes. Gentle never jumps: it moves to a new colour in small steps, which suits Ambilight by position, where lights get their colours one after the other."
+        }
+      },
+      "positions": {
+        "title": "Light positions",
+        "description": "Where each colour light is, for the effect Ambilight by position. Lights without a position show the whole picture's colour."
+      },
+      "position_edit": {
+        "title": "{light}",
+        "description": "Where is it when you look at the TV?",
+        "data": {
+          "across": "Left to right",
+          "height": "Height",
+          "clear": "Forget the position"
+        },
+        "data_description": {
+          "across": "-100 is the left edge of the screen or beyond, 0 the middle, 100 the right edge.",
+          "height": "100 is the top of the screen and the ceiling, 0 level with its middle, -100 the bottom."
+        }
       }
     },
     "error": {
@@ -127,7 +158,8 @@
       "colors_required": "Pick at least one colour."
     },
     "abort": {
-      "not_loaded": "The integration must be loaded to add lights."
+      "not_loaded": "The integration must be loaded to add lights.",
+      "no_philips_tv": "No Philips TV is set up. Add it with the Philips TV integration first."
     }
   },
   "entity": {
@@ -181,6 +213,14 @@
         "magenta": "Magenta",
         "cyan": "Cyan",
         "white": "White"
+      }
+    },
+    "ambilight_response": {
+      "options": {
+        "fast": "Fast",
+        "balanced": "Balanced",
+        "calm": "Calm",
+        "gentle": "Gentle (small steps, no jumps)"
       }
     }
   }

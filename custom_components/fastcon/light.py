@@ -29,6 +29,7 @@ from .const import (
     signal_groups_changed,
     signal_new_device,
 )
+from .ambilight import AMBILIGHT_EFFECTS
 from .entity import group_device_info, hub_device_info, light_device_info
 from .hub import FastconDevice, FastconHub
 from .protocol import (
@@ -125,7 +126,7 @@ class _FastconLightBase(LightEntity, RestoreEntity):
         """Effects from Configure -> Effects (colour lights only)."""
         if ColorMode.RGB not in self._attr_supported_color_modes:
             return None
-        return [e["name"] for e in self._hub.effects]
+        return self._hub.effect_names
 
     async def async_added_to_hass(self) -> None:
         """Restore the last assumed state and follow changes to the effects."""
@@ -166,6 +167,15 @@ class _FastconLightBase(LightEntity, RestoreEntity):
         modes = self._attr_supported_color_modes
         if ATTR_BRIGHTNESS in kwargs:
             self._attr_brightness = kwargs[ATTR_BRIGHTNESS]
+        recolored = ATTR_WHITE in kwargs or ATTR_RGB_COLOR in kwargs
+        name = kwargs.get(ATTR_EFFECT, None if recolored else self._attr_effect)
+        if self._hub.ambilight is not None and name in AMBILIGHT_EFFECTS:
+            # Also on plain on or a new brightness, which caps the Ambilight's
+            self._attr_effect = name
+            self._follow_ambilight()
+            self._attr_is_on = True
+            self.async_write_ha_state()
+            return
         if ATTR_EFFECT in kwargs and (effect := self._hub.effect(kwargs[ATTR_EFFECT])):
             self._send_effect(
                 effect,
@@ -180,8 +190,13 @@ class _FastconLightBase(LightEntity, RestoreEntity):
             or ATTR_RGB_COLOR in kwargs
             or kwargs.get(ATTR_EFFECT) == EFFECT_OFF
         ):
-            level = 127 if self._attr_color_mode == ColorMode.ONOFF else None
-            self._send(light_on(level or _level(self._attr_brightness or 255)))
+            if self._attr_color_mode == ColorMode.WHITE and self._attr_effect is None:
+                # The white channel of some lights (Dusktec TD3C001) ignores the
+                # brightness of the short command
+                self._send(self._on_command())
+            else:
+                level = 127 if self._attr_color_mode == ColorMode.ONOFF else None
+                self._send(light_on(level or _level(self._attr_brightness or 255)))
             self._attr_is_on = True
             self.async_write_ha_state()
             return
@@ -218,6 +233,18 @@ class _FastconLightBase(LightEntity, RestoreEntity):
             command = light_on(level)
         return command
 
+    def _follow_ambilight(self, restored: bool = False) -> None:
+        self._hub.async_follow_ambilight(
+            self._lights(),
+            self._attr_effect,
+            _level(self._attr_brightness or 255),
+            self._on_command(),
+            restored,
+        )
+
+    def _lights(self) -> list[FastconDevice]:
+        raise NotImplementedError
+
     def _send(self, command: bytes) -> None:
         raise NotImplementedError
 
@@ -244,6 +271,8 @@ class FastconLight(_FastconLightBase):
     async def async_added_to_hass(self) -> None:
         """Also follow availability changes and commands to all lights."""
         await super().async_added_to_hass()
+        if self._attr_is_on and self._attr_effect in AMBILIGHT_EFFECTS:
+            self._follow_ambilight(restored=True)
         entry_id = self._hub.entry.entry_id
         self.async_on_remove(
             async_dispatcher_connect(
@@ -271,6 +300,9 @@ class FastconLight(_FastconLightBase):
                 self._attr_effect = all_lights.effect
         self.async_write_ha_state()
 
+    def _lights(self) -> list[FastconDevice]:
+        return [self._device]
+
     def _send(self, command: bytes) -> None:
         self._hub.async_send_light(self._device, command)
 
@@ -287,6 +319,9 @@ class FastconAllLights(_FastconLightBase):
         super().__init__(hub, {ColorMode.RGB, ColorMode.WHITE})
         self._attr_unique_id = f"{hub.entry.entry_id}_all_lights"
         self._attr_device_info = hub_device_info(hub)
+
+    def _lights(self) -> list[FastconDevice]:
+        return list(self._hub.devices.values())
 
     def _send(self, command: bytes) -> None:
         self._hub.async_send_all(command)
@@ -353,6 +388,9 @@ class FastconGroupLight(_FastconLightBase):
             registry.async_remove(self.entity_id)
         else:
             self.hass.async_create_task(self.async_remove())
+
+    def _lights(self) -> list[FastconDevice]:
+        return self._hub.group_members(self._group_id)
 
     def _send(self, command: bytes) -> None:
         self._hub.async_send_group(self._group_id, command)

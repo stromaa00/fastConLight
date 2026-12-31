@@ -31,7 +31,7 @@ Uses the Bluetooth adapter of the Home Assistant host, so no ESP32 is needed. Co
 
 1. HACS → ⋮ → **Custom repositories** → `https://github.com/stromaa00/fastConLight`, type **Integration**
 2. Install **BRMesh / Fastcon** and restart Home Assistant
-3. **Settings → Devices & Services → Add Integration → BRMesh / Fastcon**, pick the adapter and enter the phone key (default `A1A2A3A4`)
+3. **Settings → Devices & Services → Add Integration → BRMesh / Fastcon**, pick the adapter and keep the random phone key for new lights, or enter the one your lights already use (BRMesh app; the ESP32 firmware uses `A1A2A3A4`)
 4. Press **Scan for devices**, then **Bind all devices**. Or turn on **Auto-bind discovered lights** to have every light found by a scan bound automatically.
 
 **Mesh addresses:** on a light's device page, set **Mesh address** and press **Bind**; nothing is sent before that. **Bound mesh address** shows the address in use and only changes once the light's heartbeat comes from the new address (power cycle the light if it doesn't). Several lights may get the same address, then they switch together. When a known light announces itself (after a scan and a power cycle) with another address, Home Assistant takes that address as soon as a heartbeat decoded with the mesh's phone key comes from it (within 15 minutes), so it follows changes made elsewhere, e.g. in the app.
@@ -44,13 +44,15 @@ Lights already set up in ESPHome can be added under the integration's **Configur
 
 **Effects:** under **Configure → Effects** build colour effects (name, fade or jump, speed, up to 9 colours from red, green, blue, yellow, magenta, cyan, white, off). They appear in the effect list of every colour light, group and *All lights*. Choosing a colour or white (or `effect: off` in an action) ends an effect; switching off and on keeps it. Starts with the BRMesh app's 21 built-in effects (Full color fade, Romantic, Fresh, Cozy, the flashes, Christmas, Winter, Halloween, Valentines day); **Add the BRMesh app's built-in effects** adds missing ones to an existing mesh.
 
+**Ambilight:** colour lights can follow a Philips TV. Set the TV up with Home Assistant's [Philips TV integration](https://www.home-assistant.io/integrations/philips_js), then choose it under **Configure → Ambilight**. Every colour light, group and *All lights* gets the effects *Ambilight* (whole picture), *Ambilight left*, *top*, *right* and *bottom*. *Ambilight by position* gives each light the colour nearest to it; say where each one is under **Configure → Light positions**. The light's brightness caps how bright it gets. **Response** sets how quickly they follow; *Gentle* moves in small steps without any jumps. While the TV is off, lights show the colour or white they had before. Choosing a colour, another effect or off ends it for that light. Put lights that follow the same side into a group, as each group needs only one command per update; by position, each light needs its own.
+
 **All lights at once:** every mesh has an **All lights** entity that switches all its lights with a single command, which is much faster than a group of single lights. Experimental: if your lights don't react to it, please open an issue.
 
 **Lights out of range:** flash an ESP32 with [brmesh-transmitter.yaml](brmesh-transmitter.yaml) (it's also a Bluetooth proxy) and select its `send_brmesh` action under **Configure → Settings → ESP32 transmitters**. Commands are then sent from the ESP32 too.
 
 **Replacing the BRMesh app:** enter the app's mesh key as the phone key (**Configure → Settings**), press **Scan for devices**, and stop using the app. New lights keep their app address if it's free; turn on **Auto-bind discovered lights** if Home Assistant should bind them itself. Details: [SPECIFICATION.md §7.3](SPECIFICATION.md).
 
-**Several meshes:** each phone key is its own mesh. Add another one with **Settings → Devices & Services → BRMesh / Fastcon → Add entry** and give it a name and its phone key; it can use the same adapter. Newly discovered lights go to the mesh where you last pressed **Scan for devices** (for 2 minutes after the scan); otherwise to the mesh whose **Auto-bind discovered lights** is on, or to the first mesh. A light that already went to the wrong mesh: delete it there, power cycle it and scan again in the right mesh.
+**Several meshes:** each phone key is its own mesh. Add another one with **Settings → Devices & Services → BRMesh / Fastcon → Add entry** and give it a name and its phone key; it can use the same adapter. New lights are only added, and lights only bound automatically, within 10 minutes after **Scan for devices** was pressed. They go to the mesh where you last pressed **Scan for devices** (for 2 minutes after the scan); otherwise to the mesh whose **Auto-bind discovered lights** is on, or to the first mesh. A light that already went to the wrong mesh: delete it there, power cycle it and scan again in the right mesh.
 
 ### Debugging with an ESP32 transmitter
 

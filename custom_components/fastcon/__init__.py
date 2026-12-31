@@ -46,6 +46,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: FastconConfigEntry) -> b
 async def async_unload_entry(hass: HomeAssistant, entry: FastconConfigEntry) -> bool:
     """Unload the hub."""
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        await entry.runtime_data.async_save_pending()
         entry.runtime_data.close()
     return unload_ok
 

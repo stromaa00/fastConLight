@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import copy
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from datetime import timedelta
@@ -24,6 +24,13 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .advertiser import Advertiser
+from .ambilight import (
+    AMBILIGHT_EFFECTS,
+    DEFAULT_RESPONSE,
+    JOIN_DURATION,
+    AmbilightFollower,
+    Target,
+)
 from .const import (
     ADVERTISE_SLOT,
     AUTO_BIND_COOLDOWN,
@@ -31,6 +38,8 @@ from .const import (
     CONF_ADAPTER,
     CONF_ADVERTISE_DURATION,
     CONF_ADVERTISE_INTERVAL,
+    CONF_AMBILIGHT_RESPONSE,
+    CONF_AMBILIGHT_TV,
     CONF_PHONE_KEY,
     CONF_RELAY_SCAN,
     CONF_TRANSMITTERS,
@@ -45,8 +54,12 @@ from .const import (
     INTERVAL_SAVE_CHANGE,
     MIN_HEARTBEAT_SAMPLES,
     MISSED_HEARTBEATS,
+    PAIRING_WINDOW,
+    PHILIPS_TV_DOMAIN,
     REPORTED_ADDRESS_WINDOW,
     SCAN_ADOPT_WINDOW,
+    STREAM_INTERVAL,
+    STREAM_SLOT,
     DEFAULT_EFFECTS,
     UNAVAILABLE_AFTER,
     group_device_id,
@@ -59,6 +72,7 @@ from .const import (
 )
 from .protocol import (
     ALL_LIGHTS_ADDRESS,
+    COLOR_LIGHT_TYPES,
     MAX_LIGHT_ADDRESS,
     EFFECT_COLORS,
     EFFECT_MODE_FADE,
@@ -71,9 +85,12 @@ from .protocol import (
     describe_broadcast,
     describe_command,
     device_type_name,
+    did_address,
     is_light,
+    light_on,
     parse_broadcast,
     parse_heartbeat,
+    sent_by_light,
     unwrap_rf_frame,
 )
 
@@ -89,6 +106,8 @@ LIGHT_BROADCAST_ADDRESS = "11:22:33:44:55:66"
 STORAGE_VERSION = 1
 # A command counts as fully sent once it is this close to its duration (seconds)
 AIR_TIME_TOLERANCE = 0.05
+# The shortest an ESP32 transmitter keeps a packet on air (see components/brmesh_tx)
+TRANSMITTER_MIN_DURATION = 0.1
 
 
 def _send_lock(hass: HomeAssistant) -> asyncio.Lock:
@@ -112,6 +131,9 @@ class FastconDevice:
     bind_sent: bool = False
     # Group the light is in (0 = none); a light is in at most one group
     group: int = 0
+    # Where it is as seen from the sofa, for "Ambilight by position": left to
+    # right and bottom to top of the screen, both -1 to 1
+    position: tuple[float, float] | None = None
 
     @property
     def bind_address(self) -> int:
@@ -145,6 +167,9 @@ class _Command:
     sequence: int | None = None
     aired: float = 0.0  # seconds on air so far
     errors: list[str] = field(default_factory=list)
+    # Seconds on air instead of the hub's duration: one of many quick colour
+    # updates. These give way to other commands and aren't logged one by one.
+    stream: float | None = None
 
 
 def _brightness_key(device: FastconDevice) -> str:
@@ -229,6 +254,26 @@ class FastconHub:
         # Our own recent packets, to recognise when one of our senders (the
         # adapter, an ESP32 transmitter) hears another one sending them
         self._sent_payloads: deque[bytes] = deque(maxlen=50)
+        # Colour updates: whether one was on air last, when each target had its
+        # last one, and whether they fail
+        self._last_was_stream = False
+        self._stream_aired: dict[str, float] = {}
+        self._stream_failing = False
+        self._stream_done = asyncio.Event()
+        self._full_logged = False
+        # Changed since setup; written once more on unload
+        self._save_pending = False
+        # Follows a Philips TV's Ambilight, if one is chosen under Configure
+        self.ambilight: AmbilightFollower | None = None
+        if tv := config.get(CONF_AMBILIGHT_TV):
+            self.ambilight = AmbilightFollower(
+                lambda: self._async_read_ambilight(tv),
+                self._async_stream,
+                self._async_send_target,
+                lambda: [d for d in self.devices.values() if is_light(d.device_type)],
+                config.get(CONF_AMBILIGHT_RESPONSE, DEFAULT_RESPONSE),
+                self._async_streams_sent,
+            )
 
     async def async_setup(self) -> None:
         """Load stored devices and start listening and sending."""
@@ -282,6 +327,10 @@ class FastconHub:
         self.entry.async_create_background_task(
             self.hass, self._async_send_loop(), f"{DOMAIN} sender"
         )
+        if self.ambilight is not None:
+            self.entry.async_create_background_task(
+                self.hass, self.ambilight.run(), f"{DOMAIN} ambilight"
+            )
         self.entry.async_on_unload(
             async_track_time_interval(
                 self.hass,
@@ -312,7 +361,7 @@ class FastconHub:
         if (beat := parse_heartbeat(payload, self.phone_key)) is not None:
             self._async_on_heartbeat(service_info.address, beat)
             return
-        if not service_info.address.upper().startswith(DEVICE_ADDRESS_PREFIX):
+        if not sent_by_light(service_info.address, payload):
             return
         if (found := parse_broadcast(payload)) is None:
             return
@@ -322,7 +371,17 @@ class FastconHub:
             # only one hub adopts a new light (see _adopts_new_lights).
             if self.other_hub_with(did) is not None or not self._adopts_new_lights():
                 return
+            if not self._pairing():
+                _LOGGER.debug("Ignoring new BRMesh device %s: no recent scan", did)
+                return
             used = {d.mesh_address for d in self.devices.values()}
+            if len(used) >= MAX_LIGHT_ADDRESS:
+                _LOGGER.log(
+                    logging.DEBUG if self._full_logged else logging.WARNING,
+                    "Ignoring new BRMesh device %s: the mesh is full", did,
+                )
+                self._full_logged = True
+                return
             # Keep the address the device already has (e.g. from the BRMesh
             # app) if it's free, so nothing else in the mesh has to change,
             # or if a heartbeat shows it really has it in this mesh.
@@ -401,7 +460,9 @@ class FastconHub:
         if last is not None and now - last < AUTO_BIND_COOLDOWN:
             return
         self._last_auto_bind[device.did] = now
-        if not self.auto_bind:
+        # Anyone can announce a known light's DID, and a bind carries the phone
+        # key, so this too only happens after a scan
+        if not self.auto_bind or not self._pairing():
             if reported_address and reported_address != device.mesh_address:
                 _LOGGER.info(
                     "BRMesh %s reports mesh address %d but Home Assistant uses %d; "
@@ -498,10 +559,12 @@ class FastconHub:
             d.name for d in self.devices.values() if mesh is not None and d.mesh_address == mesh
         ]
         own = info["kind"] == "control" and info.get("sequence") in self._sent_sequences
-        # Lights always send from 11:22:..., so our exact packet from any other
-        # address is one of our own senders heard by another, not a light.
+        # Lights pass our packets on, from 11:22:... or their own address. From any
+        # other address it is one of our own senders heard by another.
+        address = service_info.address.upper()
         echo = (
-            not service_info.address.upper().startswith(DEVICE_ADDRESS_PREFIX)
+            not address.startswith(DEVICE_ADDRESS_PREFIX)
+            and all(address != did_address(bytes.fromhex(did)) for did in self.devices)
             and payload in self._sent_payloads
         )
         action = describe_action({**info, "header_mesh": mesh})
@@ -696,6 +759,14 @@ class FastconHub:
             return max(scanning, key=lambda hub: hub.last_scan) is self
         return next((hub for hub in hubs if hub.auto_bind), hubs[0]) is self
 
+    def _pairing(self) -> bool:
+        """Whether a scan was started lately, in any mesh, so new lights may be added."""
+        now = time.monotonic()
+        return any(
+            hub.last_scan is not None and now - hub.last_scan < PAIRING_WINDOW
+            for hub in self._hubs()
+        )
+
     def next_free_address(self) -> int:
         """Lowest mesh address (1-239) not used by a known device."""
         used = {device.mesh_address for device in self.devices.values()}
@@ -715,6 +786,7 @@ class FastconHub:
     def async_remove_device(self, did: str) -> None:
         """Forget a device."""
         if self.devices.pop(did, None) is not None:
+            self._release((did,))
             self._last_heartbeat.pop(did, None)
             self._last_heartbeat_time.pop(did, None)
             self._heartbeat_intervals.pop(did, None)
@@ -740,6 +812,142 @@ class FastconHub:
             "effects": self.effects,
             "heartbeat_intervals": self._saved_intervals,
         }
+
+    @property
+    def effect_names(self) -> list[str]:
+        """Names of all effects a colour light offers."""
+        return [*(AMBILIGHT_EFFECTS if self.ambilight else ()), *(e["name"] for e in self.effects)]
+
+    async def _async_read_ambilight(self, entry_id: str) -> dict | None:
+        """The colours a Philips TV's Ambilight shows now, None if it shows nothing.
+
+        Uses the connection of the Philips TV integration. That integration
+        knows whether the TV is on; a TV in standby isn't asked, as its web
+        server doesn't cope well with that.
+        """
+        entry = self.hass.config_entries.async_get_entry(entry_id)
+        if (
+            entry is None
+            or entry.domain != PHILIPS_TV_DOMAIN
+            or entry.state is not ConfigEntryState.LOADED
+        ):
+            return None
+        tv = entry.runtime_data.api
+        if not tv.on or tv.powerstate not in ("On", None):
+            return None
+        return await tv.getAmbilightProcessed() or await tv.getAmbilightMeasured()
+
+    def _target_builds(
+        self, target: Target, command: bytes
+    ) -> list[tuple[str, Callable[[], bytes], frozenset[str]]]:
+        """Key, packet builder and lights of each command that reaches a target."""
+        if target.group is None:
+            (did,) = target.dids
+            device = self.devices[did]
+            return [
+                (
+                    did,
+                    lambda: self._builder.light(device.mesh_address, self.phone_key, command),
+                    target.dids,
+                )
+            ]
+        by_type: dict[int, set[str]] = {}
+        for did in target.dids:
+            by_type.setdefault(self.devices[did].device_type, set()).add(did)
+        return [
+            (
+                # The same keys as for ordinary group and all-lights commands
+                f"group:{target.group}:{device_type}" if target.group else f"all:{device_type}",
+                lambda t=device_type: self._builder.light_by_type(
+                    t, self.phone_key, command, target.group
+                ),
+                frozenset(dids),
+            )
+            for device_type, dids in sorted(by_type.items())
+        ]
+
+    @callback
+    def _async_stream(self, target: Target, command: bytes, duration: float) -> None:
+        """Queue a quick colour update, replacing the target's last one."""
+        if self.transmitters:
+            duration = max(duration, TRANSMITTER_MIN_DURATION)
+        for key, build, dids in self._target_builds(target, command):
+            self._queue(
+                f"light:stream:{key}",
+                build,
+                lambda: f"Ambilight: {describe_command(command)}",
+                targets=dids,
+                stream=duration,
+            )
+
+    async def _async_streams_sent(self) -> None:
+        """Wait until the quick colour updates were on air, at most a second.
+
+        Longer ones, for lights whose colour stands still, don't count.
+        """
+        with suppress(TimeoutError):
+            async with asyncio.timeout(1):
+                while any(
+                    c.stream is not None and c.stream <= JOIN_DURATION
+                    for c in self._pending.values()
+                ):
+                    self._stream_done.clear()
+                    await self._stream_done.wait()
+
+    @callback
+    def _async_send_target(self, target: Target, command: bytes) -> None:
+        """Queue a light command for lights that go on following the Ambilight."""
+        for key, build, dids in self._target_builds(target, command):
+            self._queue(f"light:{key}", build, lambda: describe_command(command), targets=dids)
+
+    @callback
+    def async_follow_ambilight(
+        self,
+        devices: list[FastconDevice],
+        effect: str,
+        level: int,
+        fallback: bytes,
+        restored: bool = False,
+    ) -> None:
+        """Let the colour lights among these follow the TV.
+
+        `level` is the brightest they get; `fallback` is the command for their
+        own colour, sent while the TV is off.
+        """
+        if self.ambilight is None:
+            return
+        if not restored:
+            # Lights without colour just come on
+            for device in devices:
+                if is_light(device.device_type) and device.device_type not in COLOR_LIGHT_TYPES:
+                    self.async_send_light(device, light_on(level))
+        devices = [d for d in devices if d.device_type in COLOR_LIGHT_TYPES]
+        dids = {d.did for d in devices}
+        self._drop_light_commands(dids)
+        self.ambilight.follow(devices, effect, level, fallback, restored)
+
+    @callback
+    def async_set_position(
+        self, device: FastconDevice, position: tuple[float, float] | None
+    ) -> None:
+        """Set where a light is relative to the TV; used from the next picture on."""
+        device.position = position
+        self._async_save()
+
+    def _drop_light_commands(self, dids: set[str]) -> None:
+        """Forget unsent light commands that only reach these lights."""
+        for key, command in list(self._pending.items()):
+            if key.startswith("light:") and command.targets and command.targets <= dids:
+                self._drop(key)
+
+    def _release(self, dids: Iterable[str]) -> None:
+        """Stop following the Ambilight with these lights; they got another command."""
+        if self.ambilight is None:
+            return
+        self.ambilight.release(dids := set(dids))
+        for key, command in list(self._pending.items()):
+            if command.stream is not None and command.targets & dids:
+                self._drop(key)
 
     def effect(self, name: str) -> dict | None:
         """An effect by name."""
@@ -789,6 +997,7 @@ class FastconHub:
         mode = EFFECT_MODE_FADE if effect.get("mode") == "fade" else EFFECT_MODE_JUMP
         colors = [EFFECT_COLORS[c] for c in effect["colors"] if c in EFFECT_COLORS]
         speed = int(effect.get("speed", 50))
+        self._release(d.did for d in devices)
         for device in devices:
             if not is_light(device.device_type):
                 continue
@@ -811,7 +1020,13 @@ class FastconHub:
 
     @callback
     def _async_save(self) -> None:
+        self._save_pending = True
         self._store.async_delay_save(self._data_to_save, 1)
+
+    async def async_save_pending(self) -> None:
+        """Write changes now that a reload would lose, or overwrite newer data with."""
+        if self._save_pending:
+            await self._store.async_save(self._data_to_save())
 
     def group_members(self, group_id: int) -> list[FastconDevice]:
         """Lights in a group."""
@@ -918,6 +1133,7 @@ class FastconHub:
         Unsent commands for its single lights are dropped, as these override them.
         """
         members = self.group_members(group_id)
+        self._release(d.did for d in members)
         for device in members:
             self._drop(f"light:{device.did}")
             self._drop(_brightness_key(device))
@@ -1020,6 +1236,7 @@ class FastconHub:
     @callback
     def async_send_light(self, device: FastconDevice, command: bytes) -> None:
         """Queue a light command, replacing any unsent one for the same light."""
+        self._release((device.did,))
         self._drop(_brightness_key(device))
         self._queue(
             f"light:{device.did}",
@@ -1036,6 +1253,7 @@ class FastconHub:
         type 3); with no known lights, one to mesh address 0. Unsent commands
         for single lights are dropped, as these override them.
         """
+        self._release(self.devices)
         for key in [key for key in self._pending if key.startswith("light:")]:
             self._drop(key)
         types = sorted({d.device_type for d in self.devices.values() if is_light(d.device_type)})
@@ -1066,17 +1284,32 @@ class FastconHub:
         action: Callable[[], str],
         device: FastconDevice | None = None,
         targets: frozenset[str] = frozenset(),
+        stream: float | None = None,
     ) -> None:
         self._drop(key)
         self._pending[key] = _Command(
-            key, build, action, device, frozenset((device.did,)) if device else targets
+            key,
+            build,
+            action,
+            device,
+            frozenset((device.did,)) if device else targets,
+            stream=stream,
         )
         self._wakeup.set()
 
     def _drop(self, key: str) -> None:
         """Forget a command, logging it if it already went on air."""
         command = self._pending.pop(key, None)
-        if command is not None and command.payload is not None:
+        if command is not None and command.stream is not None:
+            self._stream_done.set()
+        if command is None or command.payload is None:
+            return
+        if command.stream is None:
+            self._record_sent(command)
+            return
+        # Several a second: only say when they start or stop failing
+        if bool(command.errors) != self._stream_failing:
+            self._stream_failing = bool(command.errors)
             self._record_sent(command)
 
     def _ready_commands(self) -> list[_Command]:
@@ -1088,6 +1321,21 @@ class FastconHub:
                 ready.append(command)
             busy |= command.targets
         return ready
+
+    def _next_command(self, ready: list[_Command]) -> _Command:
+        """Least air time first: a new command goes next, then they take turns.
+
+        Colour updates never end while lights follow the Ambilight, so they and
+        other commands alternate, and among them the longest waiting one goes.
+        """
+        others = [c for c in ready if c.stream is None]
+        streams = [c for c in ready if c.stream is not None]
+        self._last_was_stream = bool(streams) and not (others and self._last_was_stream)
+        if not self._last_was_stream:
+            return min(others, key=lambda c: c.aired)
+        command = min(streams, key=lambda c: self._stream_aired.get(c.key, 0.0))
+        self._stream_aired[command.key] = time.monotonic()
+        return command
 
     async def _async_broadcast(self, command: _Command, duration: float) -> None:
         """Send from the local adapter and every ESP32 transmitter at once.
@@ -1104,7 +1352,12 @@ class FastconHub:
 
         async def local() -> None:
             try:
-                await self._advertiser.advertise(MANUFACTURER_ID, payload, duration)
+                if command.stream is None:
+                    await self._advertiser.advertise(MANUFACTURER_ID, payload, duration)
+                else:
+                    await self._advertiser.advertise(
+                        MANUFACTURER_ID, payload, duration, min(self.interval_ms, STREAM_INTERVAL)
+                    )
             except Exception as err:  # noqa: BLE001 - report any adapter failure
                 failed(self.adapter, err)
 
@@ -1162,8 +1415,7 @@ class FastconHub:
             self._wakeup.clear()
             while self._pending:
                 ready = self._ready_commands()
-                # Least air time first: a new command goes next, then they take turns
-                command = min(ready, key=lambda c: c.aired)
+                command = self._next_command(ready)
                 try:
                     await self._async_air(command, take_turns=len(ready) > 1)
                 except Exception:  # noqa: BLE001 - one bad command must not stop later ones
@@ -1172,9 +1424,13 @@ class FastconHub:
                     continue
                 if (
                     self._pending.get(command.key) is command
-                    and command.aired >= self.duration - AIR_TIME_TOLERANCE
+                    and command.aired >= self._air_time(command) - AIR_TIME_TOLERANCE
                 ):
                     self._drop(command.key)
+
+    def _air_time(self, command: _Command) -> float:
+        """Seconds a command is on air in total."""
+        return self.duration if command.stream is None else command.stream
 
     async def _async_air(self, command: _Command, take_turns: bool) -> None:
         """Put a command on air for one turn.
@@ -1190,8 +1446,8 @@ class FastconHub:
             self._sent_payloads.append(command.payload)
             _LOGGER.debug("Sending %s: %s", command.key, command.payload.hex())
         take_turns = take_turns or len(self._hubs()) > 1
-        remaining = max(self.duration - command.aired, 0)
-        duration = min(ADVERTISE_SLOT, remaining) if take_turns else remaining
+        remaining = max(self._air_time(command) - command.aired, 0)
+        duration = min(self._slot(command), remaining) if take_turns else remaining
         async with _send_lock(self.hass):
             start = time.monotonic()
             broadcast = asyncio.create_task(self._async_broadcast(command, duration))
@@ -1199,7 +1455,7 @@ class FastconHub:
                 if take_turns:
                     await broadcast
                 else:
-                    await self._async_wait_for_new_command(broadcast, start)
+                    await self._async_wait_for_new_command(broadcast, start, self._slot(command))
             finally:
                 if not broadcast.done():
                     broadcast.cancel()
@@ -1207,14 +1463,21 @@ class FastconHub:
                         await broadcast
                 command.aired += time.monotonic() - start
 
-    async def _async_wait_for_new_command(self, broadcast: asyncio.Task, start: float) -> None:
+    @staticmethod
+    def _slot(command: _Command) -> float:
+        """Seconds a command keeps the air to itself while others wait."""
+        return ADVERTISE_SLOT if command.stream is None else STREAM_SLOT
+
+    async def _async_wait_for_new_command(
+        self, broadcast: asyncio.Task, start: float, slot: float
+    ) -> None:
         """Wait until a broadcast ends, or a new command came and it had a slot."""
         self._wakeup.clear()
         wakeup = asyncio.create_task(self._wakeup.wait())
         try:
             await asyncio.wait({broadcast, wakeup}, return_when=asyncio.FIRST_COMPLETED)
             if not broadcast.done():
-                left = ADVERTISE_SLOT - (time.monotonic() - start)
+                left = slot - (time.monotonic() - start)
                 if left > 0:
                     await asyncio.wait({broadcast}, timeout=left)
         finally:

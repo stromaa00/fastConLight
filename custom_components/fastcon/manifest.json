@@ -1,6 +1,7 @@
 {
   "domain": "fastcon",
   "name": "BRMesh / Fastcon",
+  "after_dependencies": ["philips_js"],
   "bluetooth": [{ "manufacturer_id": 65520 }],
   "codeowners": ["@stromaa00"],
   "config_flow": true,
@@ -10,5 +11,5 @@
   "iot_class": "assumed_state",
   "issue_tracker": "https://github.com/stromaa00/fastConLight/issues",
   "requirements": [],
-  "version": "2.30.1"
+  "version": "2.33.1"
 }

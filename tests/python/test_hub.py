@@ -268,6 +268,13 @@ class EffectTest(unittest.IsolatedAsyncioTestCase):
         await self.light.async_turn_on(brightness=128)
         self.assertEqual(sent, [light_on(127), light_on(64)])
 
+    async def test_new_brightness_in_white_sends_white_again(self):
+        sent = []
+        self.light._send = sent.append
+        await self.light.async_turn_on(white=255)
+        await self.light.async_turn_on(brightness=128)
+        self.assertEqual(sent, [light_white(127), light_white(64)])
+
     async def test_colour_and_white_are_sent(self):
         sent = []
         self.light._send = sent.append

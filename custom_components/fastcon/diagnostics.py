@@ -32,6 +32,7 @@ async def async_get_config_entry_diagnostics(
             }
             for device in hub.devices.values()
         ],
+        "ambilight": hub.ambilight.status() if hub.ambilight else None,
         "listening_since": hub.setup_time,
         "received_broadcasts": hub.received_count,
         "recent_broadcasts": [redact_broadcast(record) for record in hub.recent_broadcasts],

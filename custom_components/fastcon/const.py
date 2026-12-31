@@ -14,6 +14,13 @@ CONF_DEVICE_TYPE = "device_type"
 CONF_DEVICE_KEY = "device_key"
 CONF_MESH_ADDRESS = "mesh_address"
 
+CONF_AMBILIGHT_TV = "ambilight_tv"  # config entry id of a Philips TV
+CONF_AMBILIGHT_RESPONSE = "ambilight_response"
+
+PHILIPS_TV_DOMAIN = "philips_js"
+
+# The key the firmware and the app start with. It is public, so a new mesh gets
+# a random one offered instead.
 DEFAULT_PHONE_KEY = "A1A2A3A4"
 # The firmware advertises each command for 3 s; lights usually react much sooner.
 DEFAULT_ADVERTISE_DURATION = 3.0
@@ -23,6 +30,9 @@ ADVERTISE_SLOT = 0.3  # seconds
 # Time between advertising packets. Connectable advertising (used first)
 # allows down to 20 ms; more packets give weak lights more chances.
 DEFAULT_ADVERTISE_INTERVAL = 100  # ms
+# Ambilight updates are on air for a moment only, so they are sent faster
+STREAM_INTERVAL = 20  # ms
+STREAM_SLOT = 0.1  # seconds; their ADVERTISE_SLOT
 # Send scan requests with the forward bit so lights relay them to lights
 # out of the adapter's range. Untested, off by default.
 DEFAULT_RELAY_SCAN = False
@@ -30,7 +40,8 @@ DEFAULT_RELAY_SCAN = False
 # Home Assistant names it esphome.<device>_send_brmesh.
 TRANSMITTER_ACTION_SUFFIX = "send_brmesh"
 
-# BRMesh lights broadcast from addresses starting with 11:22
+# Most BRMesh lights broadcast from addresses starting with 11:22; for the
+# others see protocol.sent_by_light
 DEVICE_ADDRESS_PREFIX = "11:22:"
 
 
@@ -52,6 +63,10 @@ AUTO_BIND_COOLDOWN = 60  # seconds
 # With several meshes, lights discovered this long after a mesh's scan go to
 # that mesh.
 SCAN_ADOPT_WINDOW = 120
+# New lights are only added this long after a scan. Announcements aren't
+# authenticated: anyone in range could otherwise add devices at any time and,
+# with auto-bind on, be sent the phone key. Auto-bind keeps to it as well.
+PAIRING_WINDOW = 600  # seconds
 # A mesh address a light reports when it announces itself counts as its real
 # one if a heartbeat decoded with the mesh's phone key comes from it within
 # this time (before or after the announcement)
